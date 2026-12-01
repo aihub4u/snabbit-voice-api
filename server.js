@@ -193,7 +193,7 @@ const routes = {};
 const route = (method, path, fn) => { routes[`${method} ${path}`] = fn; };
 
 route("GET", "/", async (req) => ({ status: 200, type: "text/html", body: homePage(baseUrl(req)) }));
-route("GET", "/health", async () => ({ body: { ok: true, service: "snabbit-voice-api", time_ist: istNow(), razorpay: RAZORPAY_ON, whatsapp: WHATSAPP_ON, payment_amount_inr: RAZORPAY_ON ? PAYMENT_AMOUNT_INR : null, test_calls: Boolean(SMALLEST_API_KEY), test_call_from_number: Boolean(SMALLEST_FROM_NUMBER) } }));
+route("GET", "/health", async () => ({ body: { ok: true, service: "snabbit-voice-api", time_ist: istNow(), razorpay: RAZORPAY_ON, whatsapp: WHATSAPP_ON, payment_amount_inr: RAZORPAY_ON ? PAYMENT_AMOUNT_INR : null } }));
 
 // 1. Serviceability
 route("POST", "/api/serviceability", async (req, b) => {
@@ -426,87 +426,6 @@ route("GET", "/p/:id", async (req, b, params) => {
   if (!p) return { status: 404, type: "text/html", body: page("Link not found", '<div class="card"><h1>Snabbit Services</h1><p>This payment link is invalid or has expired.</p></div>') };
   return openPaymentLink(p);
 });
-
-// Team test page: enter a number and the Smallest.ai agent calls it
-const SMALLEST_AGENT_ID = process.env.SMALLEST_AGENT_ID || "6b0ebd1626d588da788e9dc5";
-const SMALLEST_API_KEY = process.env.SMALLEST_API_KEY || "";
-const SMALLEST_FROM_NUMBER = process.env.SMALLEST_FROM_NUMBER || ""; // caller ID owned in Smallest (E.164); optional if one is attached to the agent
-const SMALLEST_API_BASE = process.env.SMALLEST_API_BASE || "https://api.smallest.ai/atoms/v1";
-const TEST_ACCESS_CODE = process.env.TEST_ACCESS_CODE || ""; // optional shared code to stop strangers using credits
-const TEST_CALLS_PER_HOUR = Number(process.env.TEST_CALLS_PER_HOUR || 30);
-const testCalls = []; // {at, phone, ok, conversation_id, error}
-
-function normalizeIndianMobile(raw) {
-  const d = String(raw || "").replace(/\D/g, "");
-  const ten = d.length === 12 && d.startsWith("91") ? d.slice(2) : d.length === 11 && d.startsWith("0") ? d.slice(1) : d;
-  return /^[6-9]\d{9}$/.test(ten) ? "+91" + ten : null;
-}
-
-route("POST", "/api/test-call", async (req, b) => {
-  if (!SMALLEST_API_KEY) return { status: 503, body: { ok: false, error: "Calling is not set up yet (SMALLEST_API_KEY missing on the server)." } };
-  if (TEST_ACCESS_CODE && String(b.access_code || "").trim() !== TEST_ACCESS_CODE) return { status: 403, body: { ok: false, error: "Wrong access code." } };
-  const phone = normalizeIndianMobile(b.phone);
-  if (!phone) return { status: 400, body: { ok: false, error: "Enter a 10-digit Indian mobile number." } };
-  const now = Date.now();
-  if (testCalls.filter((c) => now - c.at < 3600e3 && c.ok).length >= TEST_CALLS_PER_HOUR) return { status: 429, body: { ok: false, error: "Hourly test-call limit reached. Try again later." } };
-  const recent = testCalls.find((c) => c.phone === phone && c.ok && now - c.at < 120e3);
-  if (recent) return { status: 429, body: { ok: false, error: "A call to this number was started less than 2 minutes ago." } };
-  const payload = { agentId: SMALLEST_AGENT_ID, phoneNumber: phone };
-  if (SMALLEST_FROM_NUMBER) payload.fromNumber = SMALLEST_FROM_NUMBER;
-  let ok = false, conversation_id = null, error = null;
-  try {
-    const r = await fetch(`${SMALLEST_API_BASE}/conversation/outbound`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${SMALLEST_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(15000),
-    });
-    const j = await r.json().catch(() => ({}));
-    ok = r.ok && j.status !== false;
-    conversation_id = j?.data?.conversationId || null;
-    if (!ok) error = j.message || j.error || `Smallest returned HTTP ${r.status}`;
-  } catch (e) { error = "Could not reach Smallest: " + e.message; }
-  testCalls.push({ at: now, phone, ok, conversation_id, error });
-  if (testCalls.length > 200) testCalls.shift();
-  console.log("test-call", phone.slice(0, 5) + "*****" + phone.slice(-2), ok ? conversation_id : error);
-  return { status: ok ? 200 : 502, body: ok ? { ok, conversation_id, message: `Calling ${phone}… pick up in the next 30 seconds.` } : { ok, error } };
-});
-
-route("GET", "/test", async () => ({
-  type: "text/html",
-  body: page("Test the Snabbit voice agent", `<h1>Snabbit voice agent – test call</h1>
-<p class="muted">Enter your mobile number and the agent will call you. You can speak English, Hindi or any major Indian language.</p>
-<div class="card">
-<form id="f">
-<label for="ph"><b>Your mobile number</b></label>
-<div style="display:flex;gap:8px;margin-top:6px"><span style="padding:13px 10px;background:#f4f4f4;border-radius:10px">+91</span>
-<input id="ph" name="phone" type="tel" inputmode="numeric" maxlength="14" placeholder="98765 43210" required style="flex:1;padding:12px;font-size:16px;border:1px solid #ccc;border-radius:10px"></div>
-${TEST_ACCESS_CODE ? `<label for="ac" style="display:block;margin-top:12px"><b>Access code</b></label><input id="ac" name="access_code" type="password" required style="width:100%;box-sizing:border-box;margin-top:6px;padding:12px;font-size:16px;border:1px solid #ccc;border-radius:10px">` : ""}
-<button class="pay" id="go" type="submit">Call me</button>
-</form>
-<p id="msg" class="muted" style="min-height:22px;margin-bottom:0"></p>
-</div>
-<div class="card">
-<h3 style="margin-top:0">Try these on the call</h3>
-<ul class="muted" style="line-height:1.6;padding-left:18px">
-<li><b>Serviceable pincode:</b> 560034 (Bengaluru). Not served: 700001. No instant slots: 560037.</li>
-<li><b>Instant or Scheduled</b> service, then <b>Pay after service</b> or <b>Pay now</b>.</li>
-<li><b>Pay now:</b> you'll get a Snabbit WhatsApp message with a ₹1 <b>test</b> payment link (no real money).</li>
-<li>On the payment page, pay with UPI ID <code>success@razorpay</code> (or <code>failure@razorpay</code> to test a failed payment). Then tell the agent "I've paid".</li>
-<li>Note any wrong words, odd pronunciation or long pauses, with the time of your call.</li>
-</ul>
-<p class="muted">Live payment links and bookings: <a href="/demo" target="_blank">test console</a></p>
-</div>
-<script>
-const f=document.getElementById('f'),msg=document.getElementById('msg'),go=document.getElementById('go');
-f.addEventListener('submit',async e=>{e.preventDefault();go.disabled=true;go.textContent='Starting call…';msg.style.color='#555';msg.textContent='';
-const ac=document.getElementById('ac');
-try{const r=await fetch('/api/test-call',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:document.getElementById('ph').value,access_code:ac?ac.value:undefined})});
-const j=await r.json();msg.style.color=j.ok?'#0a7a2f':'#b00020';msg.textContent=j.ok?j.message:j.error;}
-catch(err){msg.style.color='#b00020';msg.textContent='Network error, try again.';}
-setTimeout(()=>{go.disabled=false;go.textContent='Call me';},4000);});
-</script>`).replace("max-width:460px", "max-width:640px"),
-}));
 
 // Debug views
 route("GET", "/api/debug/whatsapp", async () => ({ body: whatsappLog.slice(-50).reverse() }));

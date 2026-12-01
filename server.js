@@ -444,7 +444,7 @@ route("GET", "/test", async () => ({
 </ul>
 <p class="muted">Live payment links and bookings: <a href="/demo" target="_blank">test console</a></p>
 </div>
-<atoms-widget assistant-id="${SMALLEST_AGENT_ID}"></atoms-widget>
+<style>html,body{background:#fff!important;color:#1a1a1a!important}body{margin:40px auto!important;line-height:1.5!important}h1{font-size:22px!important;font-weight:700!important;margin:0 0 8px!important}h2{font-size:17px!important;font-weight:600!important;margin:0 0 8px!important}ol,ul{list-style:decimal!important;padding-left:22px!important}ul{list-style:disc!important}.card{border:1px solid #ddd!important;margin-top:14px}a{color:#0b5cff!important;text-decoration:underline!important}.muted{color:#555!important}</style><atoms-widget assistant-id="${SMALLEST_AGENT_ID}"></atoms-widget>
 <script src="https://unpkg.com/atoms-widget-core@latest/dist/embed/widget.umd.js"></script>`).replace("max-width:460px", "max-width:640px"),
 }));
 

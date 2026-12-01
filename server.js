@@ -427,6 +427,27 @@ route("GET", "/p/:id", async (req, b, params) => {
   return openPaymentLink(p);
 });
 
+// Team test page: talk to the Smallest.ai agent through its web widget
+const SMALLEST_AGENT_ID = process.env.SMALLEST_AGENT_ID || "6b0ebd1626d588da788e9dc5";
+route("GET", "/test", async () => ({
+  type: "text/html",
+  body: page("Test the Snabbit voice agent", `<h1>Snabbit voice agent – test page</h1>
+<p class="muted">Tap the voice button at the bottom right and allow microphone access. You can speak English, Hindi or any major Indian language.</p>
+<div class="card">
+<h3 style="margin-top:0">Try these</h3>
+<ul class="muted" style="line-height:1.6;padding-left:18px">
+<li><b>Serviceable pincode:</b> 560034 (Bengaluru). Not served: 700001. No instant slots: 560037.</li>
+<li><b>Instant or Scheduled</b> service, then <b>Pay after service</b> or <b>Pay now</b>.</li>
+<li><b>Pay now:</b> give your own WhatsApp number. You'll get a Snabbit message with a ₹1 <b>test</b> payment link (no real money).</li>
+<li>On the payment page, pay with UPI ID <code>success@razorpay</code> (or <code>failure@razorpay</code> to test a failed payment). Then tell the agent "I've paid".</li>
+<li>Note any wrong words, odd pronunciation or long pauses, with the time of your call.</li>
+</ul>
+<p class="muted">Live payment links and bookings: <a href="/demo" target="_blank">test console</a></p>
+</div>
+<atoms-widget assistant-id="${SMALLEST_AGENT_ID}"></atoms-widget>
+<script src="https://unpkg.com/atoms-widget-core@latest/dist/embed/widget.umd.js"></script>`).replace("max-width:460px", "max-width:640px"),
+}));
+
 // Debug views
 route("GET", "/api/debug/whatsapp", async () => ({ body: whatsappLog.slice(-50).reverse() }));
 route("GET", "/api/debug/state", async () => ({ body: { payments: [...payments.values()].map(paymentView).reverse(), bookings: [...bookings.values()].reverse() } }));

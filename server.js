@@ -552,7 +552,10 @@ route("POST", "/api/chola/promise-to-pay", async (req, b) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { status: 400, body: { error: "INVALID_DATE", message: "Give the promised date as YYYY-MM-DD." } };
   const today = istNow().date;
   if (date < today) return { status: 400, body: { error: "DATE_IN_PAST", message: "The promised date cannot be in the past." } };
-  if (date > addDays(today, 7)) return { status: 400, body: { error: "DATE_TOO_FAR", latest_allowed: addDays(today, 7), message: `The promise-to-pay date must be within 7 days, on or before ${spokenDate(addDays(today, 7))}.` } };
+  // Balance after a part payment follows the part-payment plans (up to 15 days); a fresh promise must be within 7 days.
+  const partPaid = cholaLog.payments.some((p) => p.phone === phone && p.service_type === "chola_partial" && p.status === "success");
+  const maxDays = partPaid ? 15 : 7;
+  if (date > addDays(today, maxDays)) return { status: 400, body: { error: "DATE_TOO_FAR", latest_allowed: addDays(today, maxDays), message: `The promise-to-pay date must be within ${maxDays} days, on or before ${spokenDate(addDays(today, maxDays))}.` } };
   const acc = cholaAccount(phone);
   const ptp = { ptp_id: id("ptp"), phone, promise_date: date, promise_date_spoken: spokenDate(date), callback_time: b.callback_time || b.promise_time || null,
     amount: Number(b.amount) || acc.outstanding_amount, reason: b.reason || null, created_at: new Date().toISOString() };

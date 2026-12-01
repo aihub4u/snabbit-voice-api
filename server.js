@@ -31,6 +31,8 @@ const KARIX_WA_DN_ID = process.env.KARIX_WA_DN_ID || "1001";
 // "full" sends the whole payment URL as the button value; "suffix" strips KARIX_WA_URL_PREFIX first
 const KARIX_WA_BUTTON_MODE = process.env.KARIX_WA_BUTTON_MODE || "full";
 const KARIX_WA_URL_PREFIX = process.env.KARIX_WA_URL_PREFIX || "";
+// Karix URL shortening replaces the button value with its own short code; keep it off for /p/{{1}} templates
+const KARIX_WA_SHORTEN = process.env.KARIX_WA_SHORTEN === "true";
 const WHATSAPP_ON = Boolean(KARIX_WA_TOKEN && KARIX_WA_FROM && KARIX_WA_TEMPLATE_ID);
 
 // ---------------------------------------------------------------- data
@@ -171,7 +173,7 @@ async function sendWhatsAppLink(phone, link, ref) {
         preview_url: false, type: "MEDIA_TEMPLATE",
         mediaTemplate: { templateId: KARIX_WA_TEMPLATE_ID, bodyParameterValues: {},
           buttons: { actions: [{ index: "0", payload: buttonValue, type: "url" }] } },
-        shorten_url: true,
+        shorten_url: KARIX_WA_SHORTEN,
       },
       recipient: { to: `91${phone}`, recipient_type: "individual",
         reference: { cust_ref: ref, messageTag1: "snabbit_payment_link", conversationId: ref } },

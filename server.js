@@ -196,6 +196,37 @@ route("GET", "/", async (req) => ({ status: 200, type: "text/html", body: homePa
 route("GET", "/health", async () => ({ body: { ok: true, service: "snabbit-voice-api", time_ist: istNow(), razorpay: RAZORPAY_ON, whatsapp: WHATSAPP_ON, payment_amount_inr: RAZORPAY_ON ? PAYMENT_AMOUNT_INR : null } }));
 
 // 1. Serviceability
+// Known customers (outbound calls): saved addresses keyed by 10-digit phone.
+// Loaded from the CUSTOMER_PROFILES env var (JSON) so personal data stays out of the repo, e.g.
+// {"98xxxxxxxx":{"name":"Raj","addresses":[{"label":"Home","address":"..., Bengaluru 560073"}]}}
+const customers = new Map();
+try {
+  const raw = JSON.parse(process.env.CUSTOMER_PROFILES || "{}");
+  for (const [ph, prof] of Object.entries(raw)) {
+    const k = normalizePhone(ph);
+    if (k) customers.set(k, { name: prof.name || null, addresses: (prof.addresses || []).map((a) => typeof a === "string" ? { label: "Home", address: a } : a) });
+  }
+} catch (e) { console.error("CUSTOMER_PROFILES is not valid JSON:", e.message); }
+function addressView(a) {
+  if (!a) return null;
+  const pincode = digits(a.pincode || (String(a.address).match(/\b[1-9]\d{5}\b/) || [])[0] || "");
+  const r = checkPincode(pincode);
+  return { label: a.label || "Home", address: a.address, pincode: r.valid ? r.pincode : null, city: r.city || null, serviceable: r.serviceable };
+}
+async function customerLookup(req, b) {
+  const q = new URL(req.url, "http://x").searchParams;
+  const phone = normalizePhone(b.phone || q.get("phone"));
+  if (!phone) return { status: 400, body: { found: false, error: "INVALID_PHONE", message: "Phone number is missing or invalid." } };
+  const c = customers.get(phone);
+  if (!c || !c.addresses.length) return { body: { found: false, phone, has_saved_address: false, message: "No saved address for this customer. Ask for the full service address with pincode." } };
+  const addresses = c.addresses.map(addressView);
+  const d = addresses[0];
+  return { body: { found: true, phone, name: c.name, has_saved_address: true, default_address: d, addresses,
+    message: `Saved address: ${d.address}.` + (d.serviceable ? "" : " Note: this address is not in a serviceable area.") } };
+}
+route("GET", "/api/customer", customerLookup);
+route("POST", "/api/customer", customerLookup);
+
 route("POST", "/api/serviceability", async (req, b) => {
   const r = checkPincode(b.pincode);
   let message;
@@ -379,7 +410,7 @@ route("POST", "/api/bookings", async (req, b) => {
     booking_id, status: "confirmed", service_type, pincode: r.pincode, city: r.city,
     slot_id: slot?.slot_id || null, slot_label: slot ? `${slot.day} at ${slot.label}` : null,
     payment_mode, payment_status: p ? "paid" : "due_after_service", payment_id: p?.payment_id || null,
-    amount, currency: "INR", phone: normalizePhone(b.phone), created_at: new Date().toISOString(),
+    amount, currency: "INR", phone: normalizePhone(b.phone), address: b.address ? String(b.address).slice(0, 300) : null, created_at: new Date().toISOString(),
     message: service_type === "instant"
       ? `Your instant service booking is confirmed. Booking ID ${booking_id}. Our professional will reach you shortly.`
       : `Your service is confirmed for ${slot.day} at ${slot.label}. Booking ID ${booking_id}.`,
@@ -399,7 +430,7 @@ route("GET", "/demo", async () => {
   const rows = [...payments.values()].reverse().slice(0, 20).map((p) =>
     `<tr><td>${new Date(p.created_at).toLocaleTimeString("en-IN", { timeZone: TZ })}</td><td>${p.phone}</td><td>${p.service_type}${p.slot_label ? ` (${p.slot_label})` : ""}</td><td>₹${p.amount}</td><td>${p.gateway}</td><td><b>${p.status}</b></td><td>${p.status === "pending" ? `<a href="/p/${p.payment_id}" target="_blank">Open link</a> (${p.clicks || 0} clicks)` : ""}</td></tr>`).join("");
   const bk = [...bookings.values()].reverse().slice(0, 10).map((b) =>
-    `<tr><td>${b.booking_id}</td><td>${b.service_type}${b.slot_label ? ` (${b.slot_label})` : ""}</td><td>${b.pincode}</td><td>${b.payment_mode}</td><td>${b.payment_status}</td></tr>`).join("");
+    `<tr><td>${b.booking_id}</td><td>${b.service_type}${b.slot_label ? ` (${b.slot_label})` : ""}</td><td>${b.address ? b.address.replace(/</g, "&lt;") : b.pincode}</td><td>${b.payment_mode}</td><td>${b.payment_status}</td></tr>`).join("");
   return { type: "text/html", body: page("Snabbit test console", `<h1>Snabbit test console</h1>
 <p class="muted">WhatsApp sending is mocked. When the agent says it sent a payment link, open it here, pay, then tell the agent you've paid. Auto-refreshes every 5 s.</p>
 <h3>Payment links</h3><table cellpadding="6" style="font-size:14px;border-collapse:collapse;width:100%">${rows || "<tr><td class=muted>None yet</td></tr>"}</table>

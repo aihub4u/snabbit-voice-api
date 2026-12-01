@@ -458,6 +458,132 @@ route("GET", "/p/:id", async (req, b, params) => {
   return openPaymentLink(p);
 });
 
+// ================================================================ Cholamandalam EMI collection demo
+// Delinquent-customer collection agent: account lookup, pay-now link on WhatsApp (same
+// Razorpay + Karix setup), part-payment plans, promise-to-pay and a call-outcome log
+// (stand-in for the Google Sheet in the CL Finance flow). Demo data only.
+const CHOLA_EMI = Number(process.env.CHOLA_EMI_AMOUNT || 3500);
+const CHOLA_DISCOUNT = Number(process.env.CHOLA_ONCALL_DISCOUNT || 200);
+const CHOLA_MIN_PART = Number(process.env.CHOLA_MIN_PART_PAYMENT || 1000);
+const CHOLA_OFFER_MIN = Number(process.env.CHOLA_OFFER_MINUTES || 5);
+const cholaCustomers = new Map(); // phone -> overrides from CHOLA_CUSTOMERS env (JSON)
+try { for (const [ph, v] of Object.entries(JSON.parse(process.env.CHOLA_CUSTOMERS || "{}"))) { const k = normalizePhone(ph); if (k) cholaCustomers.set(k, v); } }
+catch (e) { console.error("CHOLA_CUSTOMERS is not valid JSON:", e.message); }
+const cholaLog = { payments: [], promises: [], outcomes: [] };
+
+function addDays(dateStr, n) { const d = new Date(dateStr + "T00:00:00+05:30"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function spokenDate(iso) { return new Date(iso + "T12:00:00+05:30").toLocaleDateString("en-IN", { timeZone: TZ, day: "numeric", month: "long", year: "numeric" }); }
+function cholaAccount(phone) {
+  const o = cholaCustomers.get(phone) || {};
+  const today = istNow().date;
+  const emi = Number(o.emi_amount || CHOLA_EMI);
+  const due_date = o.due_date || addDays(today, -12);
+  const days_overdue = Math.max(0, Math.round((new Date(today) - new Date(due_date)) / 864e5));
+  const paid = cholaLog.payments.filter((x) => x.phone === phone && x.status === "success").reduce((a, x) => a + x.amount_due_now, 0);
+  const outstanding = Math.max(0, emi - paid);
+  const half = Math.round(outstanding / 2);
+  return {
+    found: true, phone, customer_name: o.name || null, lender: "Cholamandalam Finance",
+    loan_type: o.loan_type || "vehicle loan", loan_account_last4: String(o.loan_last4 || "4821"),
+    emi_amount: emi, outstanding_amount: outstanding, due_date, due_date_spoken: spokenDate(due_date), days_overdue,
+    on_call_discount: outstanding === emi ? CHOLA_DISCOUNT : 0,
+    pay_now_amount: outstanding === emi ? emi - CHOLA_DISCOUNT : outstanding,
+    offer_valid_minutes: CHOLA_OFFER_MIN,
+    part_payment: {
+      minimum_now: Math.min(CHOLA_MIN_PART, outstanding),
+      plans: outstanding > CHOLA_MIN_PART ? [
+        { plan: "A", pay_now: half, balance: outstanding - half, balance_due_by: addDays(today, 7), balance_due_by_spoken: spokenDate(addDays(today, 7)) },
+        { plan: "B", pay_now: CHOLA_MIN_PART, balance: outstanding - CHOLA_MIN_PART, balance_due_by: addDays(today, 15), balance_due_by_spoken: spokenDate(addDays(today, 15)) },
+      ] : [],
+      note: "The on-call discount applies only to full payment. Any custom amount at or above the minimum is accepted; the balance must be cleared within 15 days.",
+    },
+    consequences_note: "Continued non-payment attracts late payment charges and is reported to credit bureaus, which affects the customer's credit score.",
+    message: `Overdue EMI of ${emi} rupees on loan account ending ${o.loan_last4 || "4821"}, due on ${spokenDate(due_date)}, ${days_overdue} days overdue. Outstanding ${outstanding} rupees.`,
+  };
+}
+route("POST", "/api/chola/account", async (req, b) => {
+  const phone = normalizePhone(b.phone);
+  if (!phone) return { status: 400, body: { found: false, error: "INVALID_PHONE", message: "Phone number is missing or invalid." } };
+  return { body: cholaAccount(phone) };
+});
+
+route("POST", "/api/chola/payment-link", async (req, b) => {
+  const phone = normalizePhone(b.phone);
+  if (!phone) return { status: 400, body: { error: "INVALID_PHONE", message: "A valid 10-digit mobile number is needed." } };
+  const acc = cholaAccount(phone);
+  if (acc.outstanding_amount <= 0) return { status: 400, body: { error: "NOTHING_DUE", message: "There is no outstanding amount on this account." } };
+  const type = String(b.payment_type || "full").toLowerCase().includes("part") ? "partial" : "full";
+  let due_now = type === "full" ? acc.pay_now_amount : Math.round(Number(b.amount));
+  if (type === "partial") {
+    if (!due_now || due_now < acc.part_payment.minimum_now) return { status: 400, body: { error: "BELOW_MINIMUM", minimum_now: acc.part_payment.minimum_now, message: `The minimum part payment is ${acc.part_payment.minimum_now} rupees.` } };
+    if (due_now >= acc.outstanding_amount) { due_now = acc.outstanding_amount; }
+  }
+  const charged = RAZORPAY_ON ? PAYMENT_AMOUNT_INR : due_now; // test mode charges a token amount
+  const payment_id = id("pay");
+  let payment_link = `${baseUrl(req)}/pay/${payment_id}`, gateway_link_id = null, expires_at = Date.now() + PAYMENT_TTL_MIN * 60 * 1000;
+  if (RAZORPAY_ON) {
+    const expireBy = Math.floor(Date.now() / 1000) + Math.max(PAYMENT_TTL_MIN, 16) * 60;
+    try {
+      const link = await rzp("POST", "/payment_links", {
+        amount: Math.round(charged * 100), currency: "INR", accept_partial: false, reference_id: payment_id,
+        description: `Cholamandalam EMI ${type} payment, loan ending ${acc.loan_account_last4} (Rs ${due_now})`,
+        customer: { contact: `+91${phone}` }, notify: { sms: false, email: false }, reminder_enable: false,
+        notes: { payment_id, client: "cholamandalam", payment_type: type, amount_due_now: String(due_now) }, expire_by: expireBy,
+      });
+      payment_link = link.short_url; gateway_link_id = link.id; expires_at = expireBy * 1000;
+    } catch (e) { console.error(e.message); return { status: 502, body: { error: "PAYMENT_LINK_FAILED", message: "Could not create the payment link right now." } }; }
+  }
+  const p = { payment_id, phone, amount: charged, service_type: `chola_${type}`, gateway: RAZORPAY_ON ? "razorpay" : "mock", gateway_link_id,
+    status: "pending", payment_link, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), expires_at, client: "chola", amount_due_now: due_now };
+  payments.set(payment_id, p);
+  p.share_link = `${baseUrl(req)}/p/${payment_id}`;
+  let whatsapp = { ok: true, mock: true };
+  if (WHATSAPP_ON) { try { whatsapp = await sendWhatsAppLink(phone, p.share_link, payment_id); } catch (e) { whatsapp = { ok: false, error: e.message }; } }
+  whatsappLog.push({ to: `+91${phone}`, payment_id, link: p.share_link, gateway_link: payment_link, amount: charged, sent_at: new Date().toISOString(), mock: !WHATSAPP_ON, result: whatsapp });
+  cholaLog.payments.push(p);
+  return { body: { ...paymentView(p), payment_type: type, amount_due_now: due_now, test_charge_inr: charged, whatsapp_sent: whatsapp.ok,
+    message: whatsapp.ok ? `Payment link for ${due_now} rupees sent on WhatsApp.` : "The payment link was created but the WhatsApp message failed to send." } };
+});
+
+route("POST", "/api/chola/promise-to-pay", async (req, b) => {
+  const phone = normalizePhone(b.phone);
+  if (!phone) return { status: 400, body: { error: "INVALID_PHONE", message: "Phone number is missing or invalid." } };
+  const date = String(b.promise_date || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { status: 400, body: { error: "INVALID_DATE", message: "Give the promised date as YYYY-MM-DD." } };
+  const today = istNow().date;
+  if (date < today) return { status: 400, body: { error: "DATE_IN_PAST", message: "The promised date cannot be in the past." } };
+  if (date > addDays(today, 7)) return { status: 400, body: { error: "DATE_TOO_FAR", latest_allowed: addDays(today, 7), message: `The promise-to-pay date must be within 7 days, on or before ${spokenDate(addDays(today, 7))}.` } };
+  const acc = cholaAccount(phone);
+  const ptp = { ptp_id: id("ptp"), phone, promise_date: date, promise_date_spoken: spokenDate(date), callback_time: b.callback_time || b.promise_time || null,
+    amount: Number(b.amount) || acc.outstanding_amount, reason: b.reason || null, created_at: new Date().toISOString() };
+  cholaLog.promises.push(ptp);
+  return { status: 201, body: { ...ptp, message: `Promise to pay ${ptp.amount} rupees recorded for ${ptp.promise_date_spoken}${ptp.callback_time ? `, follow-up call at ${ptp.callback_time}` : ""}.` } };
+});
+
+route("POST", "/api/chola/call-outcome", async (req, b) => {
+  const phone = normalizePhone(b.phone);
+  const allowed = ["paid_full", "paid_partial", "promise_to_pay", "refused", "dispute", "callback", "wrong_number", "no_resolution"];
+  const status = allowed.includes(b.status) ? b.status : "no_resolution";
+  const row = { phone, status, amount_paid: Number(b.amount_paid) || 0, callback_date: b.callback_date || null, reason: b.reason || null, logged_at: new Date().toISOString() };
+  cholaLog.outcomes.push(row);
+  return { status: 201, body: { ok: true, ...row, message: "Call outcome recorded." } };
+});
+
+route("GET", "/chola", async () => {
+  const esc = (v) => String(v ?? "").replace(/</g, "&lt;");
+  const t = (iso) => new Date(iso).toLocaleTimeString("en-IN", { timeZone: TZ });
+  const pays = cholaLog.payments.slice().reverse().slice(0, 15).map((p) => `<tr><td>${t(p.created_at)}</td><td>${p.phone}</td><td>${p.service_type.replace("chola_", "")}</td><td>₹${p.amount_due_now}</td><td><b>${p.status}</b></td><td>${p.status === "pending" ? `<a href="/p/${p.payment_id}" target="_blank">Open link</a>` : ""}</td></tr>`).join("");
+  const ptps = cholaLog.promises.slice().reverse().slice(0, 15).map((x) => `<tr><td>${t(x.created_at)}</td><td>${x.phone}</td><td>₹${x.amount}</td><td>${x.promise_date}</td><td>${esc(x.callback_time)}</td><td>${esc(x.reason)}</td></tr>`).join("");
+  const outs = cholaLog.outcomes.slice().reverse().slice(0, 20).map((x) => `<tr><td>${t(x.logged_at)}</td><td>${x.phone}</td><td><b>${x.status}</b></td><td>₹${x.amount_paid}</td><td>${esc(x.callback_date)}</td><td>${esc(x.reason)}</td></tr>`).join("");
+  const tbl = (h, rows) => `<table cellpadding="6" style="font-size:14px;border-collapse:collapse;width:100%"><tr style="text-align:left;color:#555">${h.map((x) => `<th>${x}</th>`).join("")}</tr>${rows || `<tr><td class=muted colspan=${h.length}>None yet</td></tr>`}</table>`;
+  return { type: "text/html", body: page("Cholamandalam collection console", `<h1>Cholamandalam EMI collection – test console</h1>
+<p class="muted">Demo data. Payment links use Razorpay test mode (token charge). Auto-refreshes every 5 s.</p>
+<h3>Payment links</h3>${tbl(["Time", "Phone", "Type", "Amount", "Status", ""], pays)}
+<h3>Promises to pay</h3>${tbl(["Time", "Phone", "Amount", "Date", "Callback", "Reason"], ptps)}
+<h3>Call outcomes</h3>${tbl(["Time", "Phone", "Status", "Paid", "Callback date", "Reason"], outs)}
+<script>setTimeout(()=>location.reload(),5000)</script>`).replace("max-width:460px", "max-width:860px") };
+});
+
 // Debug views
 route("GET", "/api/debug/whatsapp", async () => ({ body: whatsappLog.slice(-50).reverse() }));
 route("GET", "/api/debug/state", async () => ({ body: { payments: [...payments.values()].map(paymentView).reverse(), bookings: [...bookings.values()].reverse() } }));

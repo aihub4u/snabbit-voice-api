@@ -112,7 +112,7 @@ function paymentView(p) {
   return {
     payment_id: p.payment_id, status: p.status, amount: p.amount, currency: "INR",
     service_type: p.service_type, slot_id: p.slot_id || null, phone: p.phone,
-    payment_link: p.payment_link, gateway: p.gateway,
+    payment_link: p.share_link || p.payment_link, gateway: p.gateway, clicks: p.clicks || 0,
     expires_at: new Date(p.expires_at).toISOString(), updated_at: p.updated_at,
   };
 }
@@ -278,11 +278,13 @@ route("POST", "/api/payments/link", async (req, b) => {
   };
   payments.set(payment_id, p);
   let whatsapp = { ok: true, mock: true };
+  // Customers get our own link; it redirects to the gateway checkout on click
+  p.share_link = `${baseUrl(req)}/p/${payment_id}`;
   if (WHATSAPP_ON) {
-    try { whatsapp = await sendWhatsAppLink(phone, payment_link, payment_id); }
+    try { whatsapp = await sendWhatsAppLink(phone, p.share_link, payment_id); }
     catch (e) { console.error("whatsapp", e.message); whatsapp = { ok: false, error: e.message }; }
   }
-  whatsappLog.push({ to: `+91${phone}`, payment_id, link: payment_link, amount, sent_at: new Date().toISOString(), mock: !WHATSAPP_ON, result: whatsapp });
+  whatsappLog.push({ to: `+91${phone}`, payment_id, link: p.share_link, gateway_link: payment_link, amount, sent_at: new Date().toISOString(), mock: !WHATSAPP_ON, result: whatsapp });
   return { body: { ...paymentView(p), whatsapp_sent: whatsapp.ok, whatsapp_mock: !WHATSAPP_ON,
     message: whatsapp.ok ? `Payment link for ${amount} rupees sent on WhatsApp.` : "The payment link was created but the WhatsApp message failed to send." } };
 });
@@ -393,7 +395,7 @@ route("GET", "/api/bookings/:id", async (req, b, params) => {
 route("GET", "/demo", async () => {
   expirePayments();
   const rows = [...payments.values()].reverse().slice(0, 20).map((p) =>
-    `<tr><td>${new Date(p.created_at).toLocaleTimeString("en-IN", { timeZone: TZ })}</td><td>${p.phone}</td><td>${p.service_type}${p.slot_label ? ` (${p.slot_label})` : ""}</td><td>₹${p.amount}</td><td>${p.gateway}</td><td><b>${p.status}</b></td><td>${p.status === "pending" ? `<a href="${p.gateway === "razorpay" ? p.payment_link : `/pay/${p.payment_id}`}" target="_blank">Open link</a>` : ""}</td></tr>`).join("");
+    `<tr><td>${new Date(p.created_at).toLocaleTimeString("en-IN", { timeZone: TZ })}</td><td>${p.phone}</td><td>${p.service_type}${p.slot_label ? ` (${p.slot_label})` : ""}</td><td>₹${p.amount}</td><td>${p.gateway}</td><td><b>${p.status}</b></td><td>${p.status === "pending" ? `<a href="/p/${p.payment_id}" target="_blank">Open link</a> (${p.clicks || 0} clicks)` : ""}</td></tr>`).join("");
   const bk = [...bookings.values()].reverse().slice(0, 10).map((b) =>
     `<tr><td>${b.booking_id}</td><td>${b.service_type}${b.slot_label ? ` (${b.slot_label})` : ""}</td><td>${b.pincode}</td><td>${b.payment_mode}</td><td>${b.payment_status}</td></tr>`).join("");
   return { type: "text/html", body: page("Snabbit test console", `<h1>Snabbit test console</h1>
@@ -401,6 +403,26 @@ route("GET", "/demo", async () => {
 <h3>Payment links</h3><table cellpadding="6" style="font-size:14px;border-collapse:collapse;width:100%">${rows || "<tr><td class=muted>None yet</td></tr>"}</table>
 <h3>Bookings</h3><table cellpadding="6" style="font-size:14px;border-collapse:collapse;width:100%">${bk || "<tr><td class=muted>None yet</td></tr>"}</table>
 <script>setTimeout(()=>location.reload(),5000)</script>`).replace("max-width:460px", "max-width:760px") };
+});
+
+// Short customer-facing link sent on WhatsApp: /p/<payment_id>
+async function openPaymentLink(p) {
+  await refreshFromGateway(p);
+  if (p.gateway !== "razorpay") expirePayments();
+  p.clicks = (p.clicks || 0) + 1;
+  p.last_clicked_at = new Date().toISOString();
+  const info = (title, msg) => ({ type: "text/html", body: page(title, `<div class="card"><h1>Snabbit Services</h1><p>${msg}</p></div>`) });
+  if (p.status === "success") return info("Payment received", "Payment received. Your booking is confirmed. You can close this page.");
+  if (p.status === "expired") return info("Link expired", "This payment link has expired. Please ask our assistant for a new link.");
+  if (p.status === "cancelled") return info("Link cancelled", "This payment link was cancelled.");
+  if (p.status === "failed") return info("Payment failed", "This payment didn't go through. Please ask our assistant for a new link.");
+  if (p.gateway === "razorpay") return { status: 302, type: "text/plain", body: "", headers: { Location: p.payment_link, "Cache-Control": "no-store" } };
+  return { type: "text/html", body: checkoutPage(p) };
+}
+route("GET", "/p/:id", async (req, b, params) => {
+  const p = payments.get(params.id);
+  if (!p) return { status: 404, type: "text/html", body: page("Link not found", '<div class="card"><h1>Snabbit Services</h1><p>This payment link is invalid or has expired.</p></div>') };
+  return openPaymentLink(p);
 });
 
 // Debug views
@@ -412,7 +434,7 @@ route("GET", "/pay/:id", async (req, b, params) => {
   expirePayments();
   const p = payments.get(params.id);
   if (!p) return { status: 404, type: "text/html", body: page("Link not found", "<p>This payment link is invalid.</p>") };
-  if (p.gateway === "razorpay") return { status: 302, type: "text/plain", body: "", headers: { Location: p.payment_link } };
+  if (p.gateway === "razorpay") return openPaymentLink(p);
   return { type: "text/html", body: checkoutPage(p) };
 });
 route("POST", "/pay/:id/:result", async (req, b, params) => {
@@ -461,7 +483,7 @@ function checkoutPage(p) {
 ${done ? "" : `<button class="pay" onclick="go('success')">Pay ₹${p.amount}</button><button class="fail" onclick="go('failed')">Simulate failure</button>`}
 <p class="muted">Test checkout. No real money is charged.</p></div>
 <script>async function go(r){document.querySelectorAll('button').forEach(b=>b.disabled=true);
-const x=await fetch(location.pathname+'/'+r,{method:'POST'});const j=await x.json();document.getElementById('st').textContent=j.status||'error';
+const x=await fetch('/pay/${p.payment_id}/'+r,{method:'POST'});const j=await x.json();document.getElementById('st').textContent=j.status||'error';
 document.querySelectorAll('button').forEach(b=>b.remove());}</script>`);
 }
 function homePage(base) {

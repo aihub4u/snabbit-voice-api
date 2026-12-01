@@ -292,6 +292,20 @@ route("GET", "/api/bookings/:id", async (req, b, params) => {
   return bk ? { body: bk } : { status: 404, body: { error: "BOOKING_NOT_FOUND" } };
 });
 
+// Tester page: WhatsApp is mocked, so testers open payment links from here
+route("GET", "/demo", async () => {
+  expirePayments();
+  const rows = [...payments.values()].reverse().slice(0, 20).map((p) =>
+    `<tr><td>${new Date(p.created_at).toLocaleTimeString("en-IN", { timeZone: TZ })}</td><td>${p.phone}</td><td>${p.service_type}${p.slot_label ? ` (${p.slot_label})` : ""}</td><td>₹${p.amount}</td><td><b>${p.status}</b></td><td>${p.status === "pending" ? `<a href="/pay/${p.payment_id}" target="_blank">Open link</a>` : ""}</td></tr>`).join("");
+  const bk = [...bookings.values()].reverse().slice(0, 10).map((b) =>
+    `<tr><td>${b.booking_id}</td><td>${b.service_type}${b.slot_label ? ` (${b.slot_label})` : ""}</td><td>${b.pincode}</td><td>${b.payment_mode}</td><td>${b.payment_status}</td></tr>`).join("");
+  return { type: "text/html", body: page("Snabbit test console", `<h1>Snabbit test console</h1>
+<p class="muted">WhatsApp sending is mocked. When the agent says it sent a payment link, open it here, pay, then tell the agent you've paid. Auto-refreshes every 5 s.</p>
+<h3>Payment links</h3><table cellpadding="6" style="font-size:14px;border-collapse:collapse;width:100%">${rows || "<tr><td class=muted>None yet</td></tr>"}</table>
+<h3>Bookings</h3><table cellpadding="6" style="font-size:14px;border-collapse:collapse;width:100%">${bk || "<tr><td class=muted>None yet</td></tr>"}</table>
+<script>setTimeout(()=>location.reload(),5000)</script>`).replace("max-width:460px", "max-width:760px") };
+});
+
 // Debug views
 route("GET", "/api/debug/whatsapp", async () => ({ body: whatsappLog.slice(-50).reverse() }));
 route("GET", "/api/debug/state", async () => ({ body: { payments: [...payments.values()].map(paymentView).reverse(), bookings: [...bookings.values()].reverse() } }));

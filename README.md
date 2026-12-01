@@ -19,6 +19,8 @@ Run locally: `npm start` (port 3000, or `PORT`).
 | Lookup | `GET /api/bookings/:id`, `GET /api/payments/:id` | |
 | Debug | `GET /api/debug/state`, `GET /api/debug/whatsapp` | |
 
+`GET /demo` is a test console: it lists recent payment links (WhatsApp is mocked, so open links here) and bookings, refreshing every 5 s.
+
 `/pay/:payment_id` is a test checkout page (the link sent on WhatsApp) with **Pay** and **Simulate failure** buttons; it fires the webhook like a real gateway would.
 
 ## Test data

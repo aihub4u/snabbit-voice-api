@@ -492,7 +492,7 @@ function resolveSlot(pincode, raw) {
 // ---------------------------------------------------------------- pages
 function page(title, inner) {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
-<style>body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:460px;margin:40px auto;padding:0 18px;color:#1a1a1a}
+<meta name="color-scheme" content="light"><style>html{background:#fff;color-scheme:light}body{background:#fff;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:460px;margin:40px auto;padding:0 18px;color:#1a1a1a}
 .card{border:1px solid #e5e5e5;border-radius:14px;padding:22px}h1{font-size:20px;margin:0 0 6px}.amt{font-size:34px;font-weight:700;margin:14px 0}
 button{width:100%;padding:14px;border-radius:10px;border:0;font-size:16px;font-weight:600;margin-top:10px;cursor:pointer}
 .pay{background:#0b5cff;color:#fff}.fail{background:#f1f1f1;color:#333}.muted{color:#666;font-size:14px}code{background:#f4f4f4;padding:2px 5px;border-radius:4px}</style></head>

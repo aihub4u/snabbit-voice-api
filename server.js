@@ -16,6 +16,23 @@ const INSTANT_PRICE = Number(process.env.INSTANT_PRICE || 499);
 const SCHEDULED_PRICE = Number(process.env.SCHEDULED_PRICE || 399);
 const TZ = "Asia/Kolkata";
 
+// Real integrations (all secrets come from env vars; never commit them)
+const RZP_KEY_ID = process.env.RAZORPAY_KEY_ID || "";
+const RZP_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || "";
+const RZP_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || "";
+const RAZORPAY_ON = Boolean(RZP_KEY_ID && RZP_KEY_SECRET);
+// Amount actually charged on the payment link, in rupees. Defaults to 1 for testing.
+const PAYMENT_AMOUNT_INR = Number(process.env.PAYMENT_AMOUNT_INR || 1);
+const KARIX_WA_URL = process.env.KARIX_WA_URL || "https://rcmapi.instaalerts.zone/services/rcm/sendMessage";
+const KARIX_WA_TOKEN = process.env.KARIX_WA_TOKEN || "";
+const KARIX_WA_FROM = process.env.KARIX_WA_FROM || "";
+const KARIX_WA_TEMPLATE_ID = process.env.KARIX_WA_TEMPLATE_ID || "";
+const KARIX_WA_DN_ID = process.env.KARIX_WA_DN_ID || "1001";
+// "full" sends the whole payment URL as the button value; "suffix" strips KARIX_WA_URL_PREFIX first
+const KARIX_WA_BUTTON_MODE = process.env.KARIX_WA_BUTTON_MODE || "full";
+const KARIX_WA_URL_PREFIX = process.env.KARIX_WA_URL_PREFIX || "";
+const WHATSAPP_ON = Boolean(KARIX_WA_TOKEN && KARIX_WA_FROM && KARIX_WA_TEMPLATE_ID);
+
 // ---------------------------------------------------------------- data
 // Serviceable pincode prefixes (mock coverage) -> city
 const COVERAGE = [
@@ -106,13 +123,14 @@ function baseUrl(req) {
 }
 
 // ---------------------------------------------------------------- http plumbing
-function send(res, status, body, type = "application/json") {
+function send(res, status, body, type = "application/json", extraHeaders = {}) {
   const payload = type === "application/json" ? JSON.stringify(body, null, 2) : body;
   res.writeHead(status, {
     "Content-Type": `${type}; charset=utf-8`,
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "Content-Type, x-api-key, x-razorpay-signature",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    ...extraHeaders,
   });
   res.end(payload);
 }
@@ -130,12 +148,50 @@ function readBody(req) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ---------------------------------------------------------------- Razorpay + Karix WhatsApp
+async function rzp(method, path, body) {
+  const res = await fetch(`${process.env.RAZORPAY_API_BASE || "https://api.razorpay.com/v1"}${path}`, {
+    method,
+    headers: { "Content-Type": "application/json", Authorization: "Basic " + Buffer.from(`${RZP_KEY_ID}:${RZP_KEY_SECRET}`).toString("base64") },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Razorpay ${res.status}: ${json?.error?.description || JSON.stringify(json)}`);
+  return json;
+}
+const RZP_STATUS = { created: "pending", partially_paid: "pending", paid: "success", cancelled: "cancelled", expired: "expired" };
+
+async function sendWhatsAppLink(phone, link, ref) {
+  const buttonValue = KARIX_WA_BUTTON_MODE === "suffix" && KARIX_WA_URL_PREFIX && link.startsWith(KARIX_WA_URL_PREFIX)
+    ? link.slice(KARIX_WA_URL_PREFIX.length) : link;
+  const payload = {
+    message: {
+      channel: "WABA",
+      content: {
+        preview_url: false, type: "MEDIA_TEMPLATE",
+        mediaTemplate: { templateId: KARIX_WA_TEMPLATE_ID, bodyParameterValues: {},
+          buttons: { actions: [{ index: "0", payload: buttonValue, type: "url" }] } },
+        shorten_url: true,
+      },
+      recipient: { to: `91${phone}`, recipient_type: "individual",
+        reference: { cust_ref: ref, messageTag1: "snabbit_payment_link", conversationId: ref } },
+      sender: { from: KARIX_WA_FROM },
+      preferences: { webHookDNId: KARIX_WA_DN_ID },
+    },
+    metaData: { version: "v1.0.9" },
+  };
+  const res = await fetch(KARIX_WA_URL, { method: "POST", headers: { "Content-Type": "application/json", Authentication: `Bearer ${KARIX_WA_TOKEN}` }, body: JSON.stringify(payload) });
+  const text = await res.text();
+  console.log("karix whatsapp", res.status, text.slice(0, 300));
+  return { ok: res.ok, status: res.status, response: text.slice(0, 500) };
+}
+
 // ---------------------------------------------------------------- handlers
 const routes = {};
 const route = (method, path, fn) => { routes[`${method} ${path}`] = fn; };
 
 route("GET", "/", async (req) => ({ status: 200, type: "text/html", body: homePage(baseUrl(req)) }));
-route("GET", "/health", async () => ({ body: { ok: true, service: "snabbit-voice-api", time_ist: istNow() } }));
+route("GET", "/health", async () => ({ body: { ok: true, service: "snabbit-voice-api", time_ist: istNow(), razorpay: RAZORPAY_ON, whatsapp: WHATSAPP_ON, payment_amount_inr: RAZORPAY_ON ? PAYMENT_AMOUNT_INR : null } }));
 
 // 1. Serviceability
 route("POST", "/api/serviceability", async (req, b) => {
@@ -189,23 +245,56 @@ route("POST", "/api/payments/link", async (req, b) => {
     slot = resolveSlot(r.pincode, b.slot_id || b.slot);
     if (!slot) return { status: 400, body: { error: "INVALID_SLOT", message: "Please pick one of today's available slots." } };
   }
-  const amount = Number(b.amount) || (service_type === "instant" ? INSTANT_PRICE : SCHEDULED_PRICE);
+  const price = service_type === "instant" ? INSTANT_PRICE : SCHEDULED_PRICE;
+  const amount = RAZORPAY_ON ? PAYMENT_AMOUNT_INR : (Number(b.amount) || price);
   const payment_id = id("pay");
-  const payment_link = `${baseUrl(req)}/pay/${payment_id}`;
+  let payment_link = `${baseUrl(req)}/pay/${payment_id}`;
+  let gateway_link_id = null;
+  let expires_at = Date.now() + PAYMENT_TTL_MIN * 60 * 1000;
+  if (RAZORPAY_ON) {
+    // Razorpay needs expire_by at least 15 minutes ahead
+    const expireBy = Math.floor(Date.now() / 1000) + Math.max(PAYMENT_TTL_MIN, 16) * 60;
+    try {
+      const link = await rzp("POST", "/payment_links", {
+        amount: Math.round(amount * 100), currency: "INR", accept_partial: false,
+        reference_id: payment_id,
+        description: `Snabbit ${service_type} service${slot ? `, ${slot.day} ${slot.label}` : ""}`,
+        customer: { contact: `+91${phone}` },
+        notify: { sms: false, email: false }, reminder_enable: false,
+        notes: { payment_id, pincode: r.pincode || "", service_type },
+        expire_by: expireBy,
+      });
+      payment_link = link.short_url; gateway_link_id = link.id; expires_at = expireBy * 1000;
+    } catch (e) {
+      console.error(e.message);
+      return { status: 502, body: { error: "PAYMENT_LINK_FAILED", message: "Could not create the payment link right now." } };
+    }
+  }
   const p = {
     payment_id, phone, amount, service_type, pincode: r.pincode || null,
-    slot_id: slot?.slot_id, slot_label: slot ? `${slot.day} ${slot.label}` : null, gateway: b.gateway || "razorpay",
-    status: "pending", payment_link, created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
-    expires_at: Date.now() + PAYMENT_TTL_MIN * 60 * 1000,
+    slot_id: slot?.slot_id, slot_label: slot ? `${slot.day} ${slot.label}` : null, gateway: RAZORPAY_ON ? "razorpay" : "mock",
+    gateway_link_id, status: "pending", payment_link, created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    expires_at,
   };
   payments.set(payment_id, p);
-  const msg = { to: `+91${phone}`, channel: "whatsapp", template: "snabbit_payment_link",
-    text: `Snabbit: Pay Rs ${amount} to confirm your ${service_type} service${slot ? ` ${slot.day} at ${slot.label}` : ""}: ${payment_link}`,
-    sent_at: new Date().toISOString(), mock: true };
-  whatsappLog.push(msg);
-  return { body: { ...paymentView(p), whatsapp_sent: true, whatsapp_mock: true,
-    message: "Payment link sent on WhatsApp." } };
+  let whatsapp = { ok: true, mock: true };
+  if (WHATSAPP_ON) {
+    try { whatsapp = await sendWhatsAppLink(phone, payment_link, payment_id); }
+    catch (e) { console.error("whatsapp", e.message); whatsapp = { ok: false, error: e.message }; }
+  }
+  whatsappLog.push({ to: `+91${phone}`, payment_id, link: payment_link, amount, sent_at: new Date().toISOString(), mock: !WHATSAPP_ON, result: whatsapp });
+  return { body: { ...paymentView(p), whatsapp_sent: whatsapp.ok, whatsapp_mock: !WHATSAPP_ON,
+    message: whatsapp.ok ? `Payment link for ${amount} rupees sent on WhatsApp.` : "The payment link was created but the WhatsApp message failed to send." } };
 });
+
+async function refreshFromGateway(p) {
+  if (!RAZORPAY_ON || !p.gateway_link_id || p.status !== "pending") return;
+  try {
+    const link = await rzp("GET", `/payment_links/${p.gateway_link_id}`);
+    const st = RZP_STATUS[link.status] || "pending";
+    if (st !== p.status) { p.status = st; p.updated_at = new Date().toISOString(); }
+  } catch (e) { console.error("rzp status", e.message); }
+}
 
 // 5. Payment status (agent polls this; supports long-poll up to 20s)
 async function paymentStatus(req, b, params) {
@@ -215,9 +304,10 @@ async function paymentStatus(req, b, params) {
   let p = payments.get(pid);
   if (!p) return { status: 404, body: { error: "PAYMENT_NOT_FOUND", status: "not_found" } };
   while (true) {
-    expirePayments();
+    await refreshFromGateway(p);
+    if (!RAZORPAY_ON) expirePayments();
     if (p.status !== "pending" || Date.now() >= until) break;
-    await sleep(1000);
+    await sleep(1500);
   }
   const messages = { pending: "Payment is still pending.", success: "Payment received.", failed: "The payment failed.", expired: "The payment link expired.", cancelled: "The payment was cancelled." };
   return { body: { ...paymentView(p), message: messages[p.status] } };
@@ -228,16 +318,20 @@ route("GET", "/api/payments/:id", paymentStatus);
 // 6. Payment gateway webhook (Razorpay-style payload)
 route("POST", "/api/payments/webhook", async (req, b) => {
   const sig = req.headers["x-razorpay-signature"];
-  if (sig) {
-    const expected = crypto.createHmac("sha256", WEBHOOK_SECRET).update(req.rawBody || "").digest("hex");
+  const secret = RZP_WEBHOOK_SECRET || WEBHOOK_SECRET;
+  if (sig || RZP_WEBHOOK_SECRET) {
+    const expected = crypto.createHmac("sha256", secret).update(req.rawBody || "").digest("hex");
     if (sig !== expected) return { status: 401, body: { error: "BAD_SIGNATURE" } };
   }
   const entity = b?.payload?.payment?.entity || {};
-  const pid = entity.notes?.payment_id || b.payment_id;
+  const plink = b?.payload?.payment_link?.entity || {};
+  const pid = plink.reference_id || plink.notes?.payment_id || entity.notes?.payment_id || b.payment_id;
   const p = payments.get(pid);
   if (!p) return { status: 404, body: { error: "PAYMENT_NOT_FOUND" } };
   const event = b.event || "";
-  if (event === "payment.captured" || b.status === "success") p.status = "success";
+  if (event === "payment_link.paid" || event === "payment.captured" || b.status === "success") p.status = "success";
+  else if (event === "payment_link.expired") p.status = "expired";
+  else if (event === "payment_link.cancelled") p.status = "cancelled";
   else if (event === "payment.failed" || b.status === "failed") p.status = "failed";
   p.gateway_payment_id = entity.id || p.gateway_payment_id;
   p.updated_at = new Date().toISOString();
@@ -248,6 +342,9 @@ route("POST", "/api/payments/webhook", async (req, b) => {
 route("POST", "/api/payments/cancel", async (req, b) => {
   const p = payments.get(b.payment_id);
   if (!p) return { status: 404, body: { error: "PAYMENT_NOT_FOUND" } };
+  if (p.status === "pending" && RAZORPAY_ON && p.gateway_link_id) {
+    try { await rzp("POST", `/payment_links/${p.gateway_link_id}/cancel`); } catch (e) { console.error("rzp cancel", e.message); }
+  }
   if (p.status === "pending") p.status = "cancelled";
   p.updated_at = new Date().toISOString();
   return { body: { ...paymentView(p), message: "Booking process cancelled." } };
@@ -273,7 +370,7 @@ route("POST", "/api/bookings", async (req, b) => {
     if (p.booking_id) return { body: { ...bookings.get(p.booking_id), idempotent_replay: true } };
   }
   const booking_id = `SNB${Date.now().toString().slice(-6)}${crypto.randomInt(10, 99)}`;
-  const amount = service_type === "instant" ? INSTANT_PRICE : SCHEDULED_PRICE;
+  const amount = p ? p.amount : (service_type === "instant" ? INSTANT_PRICE : SCHEDULED_PRICE);
   const booking = {
     booking_id, status: "confirmed", service_type, pincode: r.pincode, city: r.city,
     slot_id: slot?.slot_id || null, slot_label: slot ? `${slot.day} at ${slot.label}` : null,
@@ -296,7 +393,7 @@ route("GET", "/api/bookings/:id", async (req, b, params) => {
 route("GET", "/demo", async () => {
   expirePayments();
   const rows = [...payments.values()].reverse().slice(0, 20).map((p) =>
-    `<tr><td>${new Date(p.created_at).toLocaleTimeString("en-IN", { timeZone: TZ })}</td><td>${p.phone}</td><td>${p.service_type}${p.slot_label ? ` (${p.slot_label})` : ""}</td><td>₹${p.amount}</td><td><b>${p.status}</b></td><td>${p.status === "pending" ? `<a href="/pay/${p.payment_id}" target="_blank">Open link</a>` : ""}</td></tr>`).join("");
+    `<tr><td>${new Date(p.created_at).toLocaleTimeString("en-IN", { timeZone: TZ })}</td><td>${p.phone}</td><td>${p.service_type}${p.slot_label ? ` (${p.slot_label})` : ""}</td><td>₹${p.amount}</td><td>${p.gateway}</td><td><b>${p.status}</b></td><td>${p.status === "pending" ? `<a href="${p.gateway === "razorpay" ? p.payment_link : `/pay/${p.payment_id}`}" target="_blank">Open link</a>` : ""}</td></tr>`).join("");
   const bk = [...bookings.values()].reverse().slice(0, 10).map((b) =>
     `<tr><td>${b.booking_id}</td><td>${b.service_type}${b.slot_label ? ` (${b.slot_label})` : ""}</td><td>${b.pincode}</td><td>${b.payment_mode}</td><td>${b.payment_status}</td></tr>`).join("");
   return { type: "text/html", body: page("Snabbit test console", `<h1>Snabbit test console</h1>
@@ -315,6 +412,7 @@ route("GET", "/pay/:id", async (req, b, params) => {
   expirePayments();
   const p = payments.get(params.id);
   if (!p) return { status: 404, type: "text/html", body: page("Link not found", "<p>This payment link is invalid.</p>") };
+  if (p.gateway === "razorpay") return { status: 302, type: "text/plain", body: "", headers: { Location: p.payment_link } };
   return { type: "text/html", body: checkoutPage(p) };
 });
 route("POST", "/pay/:id/:result", async (req, b, params) => {
@@ -396,7 +494,7 @@ const server = http.createServer(async (req, res) => {
     const out = await handler(req, body, params);
     const status = out.status || 200;
     console.log(new Date().toISOString(), req.method, path, status, JSON.stringify(body).slice(0, 300));
-    send(res, status, out.body, out.type || "application/json");
+    send(res, status, out.body, out.type || "application/json", out.headers || {});
   } catch (e) {
     console.error(e);
     send(res, 500, { error: "INTERNAL_ERROR", message: e.message });
